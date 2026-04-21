@@ -47,3 +47,32 @@ export function writeOzonStocksCsv(filePath: string, headers: string[], rows: (s
     const content = buildSemicolonCsvContent(headers, rows);
     fs.writeFileSync(filePath, content, 'utf-8');
 }
+
+/**
+ * Пауза между последовательными запросами к /v1/analytics/stocks.
+ * Ozon отдаёт 429 с message "request rate limit per second", поэтому раздвигаем
+ * соседние чанки больше, чем на 1 секунду. В Node пауза меньше — лимит тот же,
+ * но overhead запроса выше и реального «подряд в одну секунду» обычно не случается.
+ */
+export const OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_GAS = 1200;
+export const OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_NODE = 300;
+
+/**
+ * Кроссрантаймная задержка (Node: setTimeout, GAS: Utilities.sleep) — нужна между запросами,
+ * чтобы не ловить per-second лимит Ozon.
+ */
+export function sleepMsOzon(ms: number): Promise<void> {
+    if (isNode()) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    const Utilities = (
+        globalThis as { Utilities?: { sleep: (milliseconds: number) => void } }
+    ).Utilities;
+    if (!Utilities) {
+        throw new Error('Utilities не доступен. Убедитесь, что код запущен в Google Apps Script окружении.');
+    }
+    return new Promise((resolve) => {
+        Utilities.sleep(ms);
+        resolve();
+    });
+}

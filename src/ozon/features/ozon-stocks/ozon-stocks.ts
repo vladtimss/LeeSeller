@@ -3,7 +3,13 @@ import { getOzonCredentials, getOzonStoreDisplayName } from '../../helpers/ozon.
 import { fetchProductAttributesPage, fetchAnalyticsStocks } from '../../services/ozon-api-service';
 import type { OzonProductAttributesItem, OzonAnalyticsStocksItem } from './ozon-stocks.types';
 import { adaptAnalyticsStockToCsvRow, getOzonStocksCsvHeaders } from './adapters/ozon-stocks.adapter';
-import { getOzonStocksFilePath, writeOzonStocksCsv } from './ozon-stocks.helpers';
+import {
+    getOzonStocksFilePath,
+    writeOzonStocksCsv,
+    sleepMsOzon,
+    OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_GAS,
+    OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_NODE,
+} from './ozon-stocks.helpers';
 import { logger } from '../../../common/helpers/logs/logger';
 import { isNode } from '../../../common/helpers/runtime/runtime-env.helper';
 
@@ -83,18 +89,28 @@ export async function ozonStocksByStore(storeIdentifier: OzonStoreIdentifier): P
 
     logger.info(`📡 Найдено SKU: ${uniqueSkus.length}. Запрашиваем аналитику остатков...`);
 
-    // 2. По SKU запрашиваем аналитику остатков чанками (в GAS — меньший чанк, чтобы снизить риск 500 от API)
+    // 2. По SKU запрашиваем аналитику остатков чанками (в GAS — меньший чанк, чтобы снизить риск 500 от API).
+    // Между чанками — пауза > 1 сек: у Ozon на /v1/analytics/stocks per-second лимит (429 "rate limit per second").
     const allAnalytics: OzonAnalyticsStocksItem[] = [];
     const analyticsChunkSize = isNode() ? 100 : 20;
     const skuChunks = chunkArray(uniqueSkus, analyticsChunkSize);
+    const interChunkDelayMs = isNode()
+        ? OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_NODE
+        : OZON_ANALYTICS_STOCKS_CHUNK_DELAY_MS_GAS;
 
-    // eslint-disable-next-line no-restricted-syntax
-    for (const chunk of skuChunks) {
+    for (let chunkIndex = 0; chunkIndex < skuChunks.length; chunkIndex++) {
+        const chunk = skuChunks[chunkIndex];
         logger.info(`📄 Запрос в /v1/analytics/stocks, skus: ${chunk.join(', ')}`);
         const response = await fetchAnalyticsStocks(credentials, { skus: chunk });
         const stocks = response.items ?? [];
         allAnalytics.push(...stocks);
         logger.info(`📡 Analytics stocks: обработано SKU чанком ${chunk.length}, всего строк: ${allAnalytics.length}`);
+
+        const isLastChunk = chunkIndex === skuChunks.length - 1;
+        if (!isLastChunk) {
+            logger.info(`⏳ Пауза ${interChunkDelayMs} мс перед следующим чанком (лимит Ozon per-second)...`);
+            await sleepMsOzon(interChunkDelayMs);
+        }
     }
 
     if (allAnalytics.length === 0) {
