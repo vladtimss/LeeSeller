@@ -191,6 +191,7 @@ function writeOzonStocksCsvToSheetGAS(
                         };
                     };
                 };
+                flush: () => void;
             };
         }
     ).SpreadsheetApp;
@@ -255,10 +256,10 @@ function writeOzonStocksCsvToSheetGAS(
     }
 
     const filteredExisting = existingRows.filter((row) => {
-        const storeCell = String(row[STORE_COL - 1] ?? '').trim();
-        if (!storeCell) {
-            return true;
+        if (isSheetRowFullyEmpty(row)) {
+            return false;
         }
+        const storeCell = String(row[STORE_COL - 1] ?? '').trim();
         return storeCell !== targetStore;
     });
 
@@ -274,8 +275,23 @@ function writeOzonStocksCsvToSheetGAS(
         sheet.getRange(dataStartRow, 1, combined.length, lastCol).setValues(combined);
     }
 
+    SpreadsheetApp.flush();
+
     const Logger = (globalThis as { Logger?: { log: (message: string) => void } }).Logger;
     if (Logger) {
         Logger.log('✅ Данные записаны в лист: ' + sheetName);
     }
+}
+
+/**
+ * Проверяет, что строка листа полностью пустая (все ячейки — пустая строка или whitespace, чисел нет).
+ * Числа (включая 0) считаются значением → строка не пустая.
+ */
+function isSheetRowFullyEmpty(row: (string | number)[]): boolean {
+    return row.every((cell) => {
+        if (typeof cell === 'number') {
+            return false;
+        }
+        return String(cell ?? '').trim() === '';
+    });
 }
