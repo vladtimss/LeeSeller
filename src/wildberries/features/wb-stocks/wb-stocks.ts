@@ -93,17 +93,26 @@ export async function wbStocksByStore(
             return;
         }
 
-        const lines7 = csvContent7.split('\n').filter((line) => line.trim() !== '');
-        const lines28 = csvContent28.split('\n').filter((line) => line.trim() !== '');
+        const lines7 = splitCsvRows(csvContent7);
+        const lines28 = splitCsvRows(csvContent28);
         if (lines7.length === 0) {
             logger.info('⚠️  CSV за 7 дней не содержит данных.');
             return;
         }
 
         const headers7 = parseCsvLine(lines7[0]);
-        const rows7 = lines7.slice(1).map((line) => parseCsvLine(line));
+        const rows7 = lines7
+            .slice(1)
+            .map((line) => parseCsvLine(line))
+            .filter((row) => !isCsvRowFullyEmpty(row));
         const headers28 = lines28.length > 0 ? parseCsvLine(lines28[0]) : [];
-        const rows28 = lines28.length > 1 ? lines28.slice(1).map((line) => parseCsvLine(line)) : [];
+        const rows28 =
+            lines28.length > 1
+                ? lines28
+                    .slice(1)
+                    .map((line) => parseCsvLine(line))
+                    .filter((row) => !isCsvRowFullyEmpty(row))
+                : [];
 
         const { headers, rows } = mergeStocksReportsWithOrders7And28(headers7, rows7, headers28, rows28);
         logger.info('📊 Получено строк данных: ' + rows.length);
@@ -145,12 +154,13 @@ export async function wbStocksByStore(
 /** Имена колонок заказов в отчёте WB (переименуем в *, 7 и добавим *, 28). */
 const ORDERS_COUNT_HEADER = 'OrdersCount';
 const ORDERS_SUM_HEADER = 'OrdersSum';
-/** Ключ для ВПР: одна строка = один артикул на одном складе. */
-const KEY_HEADERS = ['VendorCode', 'RegionName', 'OfficeName'] as const;
+/** Ключ для ВПР: один товар/размер на одном складе. Availability не входит, так как WB меняет его между периодами. */
+const KEY_HEADERS = ['VendorCode', 'NmID', 'ChrtID', 'RegionName', 'OfficeName'] as const;
 
 /**
- * Сливает отчёт за 7 дней (основа) с отчётом за 28 дней: переименовывает OrdersCount/OrdersSum в *, 7,
- * подтягивает из отчёта за 28 дней OrdersCount и OrdersSum по ключу VendorCode + RegionName + OfficeName (как ВПР).
+ * Сливает отчёты за 7 и 28 дней.
+ * 28-дневный отчёт берём как полную базу строк, чтобы не потерять склады, где за 7 дней уже нет строки,
+ * но за 28 дней были заказы. 7-дневные OrdersCount/OrdersSum подставляем по ключу товара/склада.
  */
 function mergeStocksReportsWithOrders7And28(
     headers7: string[],
@@ -160,20 +170,35 @@ function mergeStocksReportsWithOrders7And28(
 ): { headers: string[]; rows: string[][] } {
     const idxOrdersCount28 = headers28.indexOf(ORDERS_COUNT_HEADER);
     const idxOrdersSum28 = headers28.indexOf(ORDERS_SUM_HEADER);
+    const idxOrdersCount7 = headers7.indexOf(ORDERS_COUNT_HEADER);
+    const idxOrdersSum7 = headers7.indexOf(ORDERS_SUM_HEADER);
 
     const idxKey7 = KEY_HEADERS.map((name) => headers7.indexOf(name));
     const idxKey28 = KEY_HEADERS.map((name) => headers28.indexOf(name));
 
     const keyComplete =
-        idxKey7.every((i) => i >= 0) && idxKey28.every((i) => i >= 0) && idxOrdersCount28 >= 0 && idxOrdersSum28 >= 0;
+        idxKey7.every((i) => i >= 0) &&
+        idxKey28.every((i) => i >= 0) &&
+        idxOrdersCount7 >= 0 &&
+        idxOrdersSum7 >= 0 &&
+        idxOrdersCount28 >= 0 &&
+        idxOrdersSum28 >= 0;
 
-    const map28ByKey = new Map<string, [string, string]>();
+    const map7ByKey = new Map<string, StockOrdersByPeriod>();
+    const row7ByKey = new Map<string, string[]>();
+    const map28ByKey = new Map<string, StockOrdersByPeriod>();
     if (keyComplete) {
+        for (const row of rows7) {
+            const key = buildRowKey(row, idxKey7);
+            addStockOrdersByPeriod(map7ByKey, key, row, idxOrdersCount7, idxOrdersSum7);
+            if (!row7ByKey.has(key)) {
+                row7ByKey.set(key, row);
+            }
+        }
+
         for (const row of rows28) {
-            const key = idxKey28.map((i) => row[i] ?? '').join('\t');
-            const count = row[idxOrdersCount28] ?? '';
-            const sum = row[idxOrdersSum28] ?? '';
-            map28ByKey.set(key, [count, sum]);
+            const key = buildRowKey(row, idxKey28);
+            addStockOrdersByPeriod(map28ByKey, key, row, idxOrdersCount28, idxOrdersSum28);
         }
     }
 
@@ -189,21 +214,101 @@ function mergeStocksReportsWithOrders7And28(
     newHeaders.push('OrdersCount, 28', 'OrdersSum, 28');
 
     const newRows: string[][] = [];
-    for (const row7 of rows7) {
-        let count28 = '';
-        let sum28 = '';
-        if (keyComplete) {
-            const key = idxKey7.map((i) => row7[i] ?? '').join('\t');
-            const pair = map28ByKey.get(key);
-            if (pair) {
-                count28 = pair[0];
-                sum28 = pair[1];
-            }
+    const usedKeys = new Set<string>();
+
+    if (!keyComplete) {
+        for (const row7 of rows7) {
+            newRows.push([...row7, '', '']);
         }
-        newRows.push([...row7, count28, sum28]);
+
+        return { headers: newHeaders, rows: newRows };
+    }
+
+    for (const row28 of rows28) {
+        const key = buildRowKey(row28, idxKey28);
+        const row7Orders = map7ByKey.get(key);
+        const row28Orders = map28ByKey.get(key);
+        const row7 = row7ByKey.get(key);
+        const baseRow = row7 ? [...row7] : convertRowToHeaders(row28, headers28, headers7);
+
+        baseRow[idxOrdersCount7] = row7Orders?.count ?? '0';
+        baseRow[idxOrdersSum7] = row7Orders?.sum ?? '0';
+
+        newRows.push([...baseRow, row28Orders?.count ?? '0', row28Orders?.sum ?? '0']);
+        usedKeys.add(key);
+    }
+
+    for (const row7 of rows7) {
+        const key = buildRowKey(row7, idxKey7);
+        if (usedKeys.has(key)) {
+            continue;
+        }
+
+        newRows.push([...row7, '0', '0']);
     }
 
     return { headers: newHeaders, rows: newRows };
+}
+
+interface StockOrdersByPeriod {
+    count: string;
+    sum: string;
+}
+
+function splitCsvRows(csvContent: string): string[] {
+    return csvContent.split(/\r?\n/u).filter((line) => line.trim() !== '');
+}
+
+function isCsvRowFullyEmpty(row: string[]): boolean {
+    return row.every((cell) => String(cell ?? '').trim() === '');
+}
+
+function buildRowKey(row: string[], keyIndexes: number[]): string {
+    return keyIndexes.map((index) => String(row[index] ?? '').trim()).join('\t');
+}
+
+function addStockOrdersByPeriod(
+    target: Map<string, StockOrdersByPeriod>,
+    key: string,
+    row: string[],
+    countIndex: number,
+    sumIndex: number,
+): void {
+    const current = target.get(key);
+    const count = row[countIndex] ?? '';
+    const sum = row[sumIndex] ?? '';
+
+    if (!current) {
+        target.set(key, { count, sum });
+        return;
+    }
+
+    target.set(key, {
+        count: sumNumericStrings(current.count, count),
+        sum: sumNumericStrings(current.sum, sum),
+    });
+}
+
+function sumNumericStrings(left: string, right: string): string {
+    const total = parseLocaleNumber(left) + parseLocaleNumber(right);
+    return Number.isInteger(total) ? String(total) : String(total).replace('.', ',');
+}
+
+function parseLocaleNumber(value: string): number {
+    const normalized = value.trim().replace(',', '.');
+    if (!normalized) {
+        return 0;
+    }
+
+    const parsed = Number(normalized);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function convertRowToHeaders(row: string[], sourceHeaders: string[], targetHeaders: string[]): string[] {
+    return targetHeaders.map((header) => {
+        const sourceIndex = sourceHeaders.indexOf(header);
+        return sourceIndex >= 0 ? (row[sourceIndex] ?? '') : '';
+    });
 }
 
 /**
@@ -252,6 +357,7 @@ function writeWBStocksToSheetGAS(
                 getActiveSpreadsheet: () => {
                     getSheetByName: (name: string) => {
                         getLastRow: () => number;
+                        getLastColumn: () => number;
                         getRange: (
                             row: number,
                             col: number,
@@ -265,6 +371,7 @@ function writeWBStocksToSheetGAS(
                     } | null;
                     insertSheet: (name: string) => {
                         getLastRow: () => number;
+                        getLastColumn: () => number;
                         getRange: (
                             row: number,
                             col: number,
@@ -316,13 +423,17 @@ function writeWBStocksToSheetGAS(
         return v;
     };
     const lastCol = headers.length;
+    const clearLastCol = Math.max(lastCol, sheet.getLastColumn());
     const dataStartRow = 2;
 
     if (headers.length > 0) {
         sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
     }
 
-    const normalizedRows = rows.map((row) => row.map((v) => normalizeForSheet(v))) as (string | number)[][];
+    const STORE_COL = 1; // "Магазин"
+    const normalizedRows = rows
+        .map((row) => row.map((v) => normalizeForSheet(v)) as (string | number)[])
+        .filter((row) => !isSheetRowWithoutStore(row, STORE_COL));
     const existingLastRow = sheet.getLastRow();
     let existingRows: (string | number)[][] = [];
 
@@ -335,7 +446,10 @@ function writeWBStocksToSheetGAS(
         if (isSheetRowFullyEmpty(row)) {
             return false;
         }
-        const storeCell = String(row[0] ?? '').trim();
+        if (isSheetRowWithoutStore(row, STORE_COL)) {
+            return false;
+        }
+        const storeCell = String(row[STORE_COL - 1] ?? '').trim();
         return storeCell !== targetStore;
     });
 
@@ -343,7 +457,7 @@ function writeWBStocksToSheetGAS(
 
     if (existingLastRow >= dataStartRow) {
         const numExisting = existingLastRow - dataStartRow + 1;
-        sheet.getRange(dataStartRow, 1, numExisting, lastCol).clearContent();
+        sheet.getRange(dataStartRow, 1, numExisting, clearLastCol).clearContent();
     }
 
     if (combined.length > 0) {
@@ -369,6 +483,14 @@ function isSheetRowFullyEmpty(row: (string | number)[]): boolean {
         }
         return String(cell ?? '').trim() === '';
     });
+}
+
+/**
+ * В отчётных листах валидная строка всегда начинается с "Магазин".
+ * Строки без магазина считаем мусором листа и не переносим перед новой выгрузкой.
+ */
+function isSheetRowWithoutStore(row: (string | number)[], storeCol: number): boolean {
+    return String(row[storeCol - 1] ?? '').trim() === '';
 }
 
 /**
